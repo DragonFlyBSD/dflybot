@@ -386,6 +386,110 @@ func TestAnnotatedTag_NewAnnouncement(t *testing.T) {
 	}
 }
 
+// Test: an annotated tag is announced only once and state records its tag object SHA
+func TestAnnotatedTag_NoRepeatAnnouncement(t *testing.T) {
+	repo := newTestRepo(t)
+	tag := "v1.0"
+
+	sha := gitCommit(t, repo, "release")
+	gitTag(t, repo, tag, sha, "annotated "+tag)
+
+	out, err := exec.Command("git", "-C", repo, "rev-parse", "refs/tags/"+tag).Output()
+	if err != nil {
+		t.Fatalf("failed to resolve tag object: %v", err)
+	}
+	tagObjSHA := strings.TrimSpace(string(out))
+	if tagObjSHA == sha {
+		t.Fatalf("expected annotated tag object SHA to differ from commit SHA")
+	}
+
+	m := &Monitor{
+		config: &MonitorConfig{
+			Name:    "test",
+			RepoDir: repo + "/.git",
+		},
+		state: State{
+			LastSeen: map[string]string{},
+			SeenTags: map[string]string{},
+		},
+		logger: slog.Default(),
+	}
+
+	for i := 0; i < 3; i++ {
+		ans := m.collectAnnouncements()
+		if i == 0 {
+			if len(ans) != 1 {
+				t.Fatalf("expected 1 announcement, got %d", len(ans))
+			}
+			if ans[0].tagUpdated {
+				t.Fatalf("did not expect updated tag")
+			}
+		} else if len(ans) != 0 {
+			t.Fatalf("expected no announcement on collect %d, got %d", i+1, len(ans))
+		}
+	}
+
+	if got := m.state.SeenTags[tag]; got != tagObjSHA {
+		t.Fatalf("SeenTags[%q] = %q, expected tag object SHA %q", tag, got, tagObjSHA)
+	}
+}
+
+// Test: migrate legacy state storing the dereferenced commit SHA for an
+// annotated tag without announcing a spurious update.
+func TestAnnotatedTag_MigrateLegacyState(t *testing.T) {
+	repo := newTestRepo(t)
+	tag := "v1.0"
+
+	sha := gitCommit(t, repo, "release")
+	gitTag(t, repo, tag, sha, "annotated "+tag)
+
+	out, err := exec.Command("git", "-C", repo, "rev-parse", "refs/tags/"+tag).Output()
+	if err != nil {
+		t.Fatalf("failed to resolve tag object: %v", err)
+	}
+	tagObjSHA := strings.TrimSpace(string(out))
+
+	m := &Monitor{
+		config: &MonitorConfig{
+			Name:    "test",
+			RepoDir: repo + "/.git",
+		},
+		state: State{
+			LastSeen: map[string]string{},
+			SeenTags: map[string]string{tag: sha},
+		},
+		logger: slog.Default(),
+	}
+
+	if ans := m.collectAnnouncements(); len(ans) != 0 {
+		t.Fatalf("expected no announcements, got %d", len(ans))
+	}
+	if got := m.state.SeenTags[tag]; got != tagObjSHA {
+		t.Fatalf("SeenTags[%q] = %q, expected tag object SHA %q", tag, got, tagObjSHA)
+	}
+	if ans := m.collectAnnouncements(); len(ans) != 0 {
+		t.Fatalf("expected no announcements after migration, got %d", len(ans))
+	}
+
+	newSHA := gitCommit(t, repo, "new release")
+	gitTag(t, repo, tag, newSHA, "retag "+tag)
+	var tagAns *announcement
+	for _, a := range m.collectAnnouncements() {
+		if a.tag == tag {
+			tagAns = a
+		}
+	}
+	if tagAns == nil {
+		t.Fatalf("expected tag announcement after tag update")
+	}
+	if !tagAns.tagUpdated {
+		t.Fatalf("expected tag updated")
+	}
+	if tagAns.info.Hash != newSHA {
+		t.Fatalf("tag points to wrong commit %q, expected %q", tagAns.info.Hash, newSHA)
+	}
+}
+
 // Test: update an annotated tag -> updated announcement
 func TestAnnotatedTag_UpdateAnnouncement(t *testing.T) {
 	repo := newTestRepo(t)
