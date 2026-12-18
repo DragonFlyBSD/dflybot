@@ -36,18 +36,36 @@ const (
 	// "error get update, error do request for method getUpdates ...
 	// unexpected EOF".
 	pollTimeout = 30 * time.Second
+
+	// Default IRC message batching settings, overridden by config.
+	//
+	// Inactivity delay before flushing a batch
+	defaultMergeWindow = 15 // seconds
+	// Maximum time a batch may be held
+	defaultMergeMaxAge = 60 // seconds
+	// Stay below Telegram's 4096-character limit to leave room for HTML
+	// escaping and multi-byte characters.
+	defaultMergeMaxLen = 4000
 )
 
 type TgBot struct {
-	bot    *bot.Bot
-	chats  []int64
-	format *template.Template
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	bot     *bot.Bot
+	chats   []int64
+	format  *template.Template
+	batcher *tgBatcher
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
 }
 
-func NewTgBot(token string, chats []int64, format *template.Template) (*TgBot, error) {
+func NewTgBot(
+	token string,
+	chats []int64,
+	format *template.Template,
+	mergeWindow int,
+	mergeMaxAge int,
+	mergeMaxLen int,
+) (*TgBot, error) {
 	b, err := bot.New(token,
 		bot.WithHTTPClient(pollTimeout, &http.Client{
 			Timeout: 2 * pollTimeout,
@@ -85,6 +103,8 @@ func NewTgBot(token string, chats []int64, format *template.Template) (*TgBot, e
 		chats:  chats,
 		format: format,
 	}
+	tgbot.batcher = newTgBatcher(mergeWindow, mergeMaxAge, mergeMaxLen,
+		tgbot.sendMessage, tgbot.measureMessage)
 
 	b.RegisterHandler(bot.HandlerTypeMessageText, "/start", bot.MatchTypeExact,
 		func(ctx context.Context, _ *bot.Bot, update *models.Update) {
@@ -133,6 +153,7 @@ func (b *TgBot) send(ctx context.Context, msg *bot.SendMessageParams) {
 
 func (b *TgBot) Start() {
 	b.ctx, b.cancel = context.WithCancel(context.Background())
+	b.batcher.Start()
 	if me, err := b.bot.GetMe(b.ctx); err != nil {
 		slog.Error("TG bot GetMe failed", "error", err)
 		return
@@ -148,6 +169,10 @@ func (b *TgBot) Start() {
 }
 
 func (b *TgBot) Stop() {
+	// Flush pending messages while the Telegram context is still valid.
+	if b.batcher != nil {
+		b.batcher.Stop()
+	}
 	if b.cancel != nil {
 		b.cancel()
 		b.cancel = nil
@@ -167,18 +192,316 @@ func (b *TgBot) Post(msg Message) {
 		return
 	}
 
+	b.batcher.Add(msg)
+}
+
+func (b *TgBot) renderMessage(msg Message) string {
 	text, err := renderFormat(b.format, msg)
 	if err != nil {
-		slog.Error("TB bot message template render failed", "error", err)
+		slog.Error("TG bot message template render failed", "error", err)
 		// Fall back to the raw text so nothing is silently lost.
-		text = msg.Text
+		return msg.Text
+	}
+	return text
+}
+
+// measureMessage returns the rendered Telegram text length in UTF-16 code
+// units, which is a conservative upper bound for Telegram's limit because
+// HTML tags and entities are included.
+func (b *TgBot) measureMessage(msg Message) int {
+	s := b.renderMessage(msg)
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2 // surrogate pair in UTF-16
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+func (b *TgBot) sendMessage(msg Message) {
+	for _, part := range b.batcher.splitMessage(msg) {
+		text := b.renderMessage(part)
+		for _, chatID := range b.chats {
+			b.send(b.ctx, &bot.SendMessageParams{
+				ChatID:    chatID,
+				Text:      text,
+				ParseMode: models.ParseModeHTML,
+			})
+		}
+	}
+}
+
+// tgBatcher coalesces consecutive IRC messages from the same sender and
+// channel into one Telegram message.  A single goroutine owns the pending
+// batch and its timer, which keeps ordering and shutdown deterministic.
+type tgBatcher struct {
+	flush   func(Message)
+	measure func(Message) int
+	window  time.Duration
+	maxAge  time.Duration
+	maxLen  int
+
+	in     chan Message
+	stopCh chan struct{}
+	doneCh chan struct{}
+
+	mu      sync.Mutex
+	started bool
+	stopped bool
+}
+
+func newTgBatcher(
+	window, maxAge, maxLen int,
+	flush func(Message),
+	measure func(Message) int,
+) *tgBatcher {
+	if window == 0 {
+		window = defaultMergeWindow
+	}
+	if maxAge == 0 {
+		maxAge = defaultMergeMaxAge
+	}
+	if maxLen == 0 {
+		maxLen = defaultMergeMaxLen
+	}
+	return &tgBatcher{
+		flush:   flush,
+		measure: measure,
+		window:  time.Duration(window) * time.Second,
+		maxAge:  time.Duration(maxAge) * time.Second,
+		maxLen:  maxLen,
+		in:      make(chan Message, 100),
+		stopCh:  make(chan struct{}),
+		doneCh:  make(chan struct{}),
+	}
+}
+
+func (b *tgBatcher) Start() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.started || b.stopped {
+		return
 	}
 
-	for _, chatID := range b.chats {
-		b.send(b.ctx, &bot.SendMessageParams{
-			ChatID:    chatID,
-			Text:      text,
-			ParseMode: models.ParseModeHTML,
-		})
+	b.started = true
+	go b.run()
+}
+
+func (b *tgBatcher) Add(msg Message) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.started || b.stopped {
+		return
 	}
+
+	// Holding mu while sending prevents Stop from closing stopCh before
+	// this message is accepted.
+	b.in <- msg
+}
+
+func (b *tgBatcher) Stop() {
+	b.mu.Lock()
+	if b.stopped {
+		started := b.started
+		b.mu.Unlock()
+		if started {
+			<-b.doneCh
+		}
+		return
+	}
+
+	b.stopped = true
+	started := b.started
+	close(b.stopCh)
+	b.mu.Unlock()
+	if started {
+		<-b.doneCh
+	}
+}
+
+func (b *tgBatcher) run() {
+	defer close(b.doneCh)
+
+	var pending *Message
+	var start time.Time
+	var pendingBatched bool
+
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		<-timer.C
+	}
+	var timerC <-chan time.Time
+	defer timer.Stop()
+
+	stopTimer := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerC = nil
+	}
+	resetTimer := func(d time.Duration) {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(d)
+		timerC = timer.C
+	}
+
+	flushPending := func() {
+		if pending != nil {
+			b.flush(*pending)
+			pending = nil
+		}
+		pendingBatched = false
+		stopTimer()
+	}
+
+	process := func(msg Message) {
+		if !b.mergeableMessage(msg) {
+			flushPending()
+			b.flush(msg)
+			return
+		}
+
+		now := time.Now()
+		if pending != nil && b.sameBatch(*pending, msg) && now.Sub(start) < b.maxAge {
+			candidate := *pending
+			if pendingBatched {
+				candidate.Text = pending.Text + "\n" + msg.Text
+			} else {
+				candidate.Text = "\n" + pending.Text + "\n" + msg.Text
+			}
+			if b.measure(candidate) <= b.maxLen {
+				*pending = candidate
+				pendingBatched = true
+				d := b.window
+				if remaining := b.maxAge - now.Sub(start); remaining < d {
+					d = remaining
+				}
+				resetTimer(d)
+				return
+			}
+		}
+
+		flushPending()
+		m := msg
+		pending = &m
+		start = now
+		d := b.window
+		if d > b.maxAge {
+			d = b.maxAge
+		}
+		resetTimer(d)
+	}
+
+	for {
+		select {
+		case msg := <-b.in:
+			process(msg)
+		case <-timerC:
+			flushPending()
+		case <-b.stopCh:
+			// Drain messages already queued, then flush the final batch.
+			for {
+				select {
+				case msg := <-b.in:
+					process(msg)
+				default:
+					flushPending()
+					return
+				}
+			}
+		}
+	}
+}
+
+// mergeableMessage reports whether messages can be merged with their
+// predecessor.  Only plain IRC channel messages are merged; webhook
+// notifications and IRC ACTION messages are sent as-is.
+func (b *tgBatcher) mergeableMessage(msg Message) bool {
+	return msg.Source == SourceIRC && msg.Event == "" &&
+		strings.HasPrefix(msg.Target, "#")
+}
+
+func (b *tgBatcher) sameBatch(ma, mb Message) bool {
+	return ma.Source == mb.Source && ma.Target == mb.Target &&
+		ma.From == mb.From && ma.Event == mb.Event
+}
+
+// splitMessage splits an oversized message into parts that each fit within
+// the batcher's maxLen as measured by its measure function.  Splitting happens
+// on line, then rune, boundaries in the raw text before rendering, so HTML
+// markup is never split.
+func (b *tgBatcher) splitMessage(msg Message) []Message {
+	if b.measure(msg) <= b.maxLen || msg.Text == "" {
+		return []Message{msg}
+	}
+
+	makePart := func(text string) Message {
+		part := msg
+		part.Text = text
+		return part
+	}
+	fits := func(text string) bool {
+		return b.measure(makePart(text)) <= b.maxLen
+	}
+
+	var parts []Message
+	var cur strings.Builder
+	flushCur := func() {
+		if cur.Len() > 0 {
+			parts = append(parts, makePart(cur.String()))
+			cur.Reset()
+		}
+	}
+
+	for _, line := range strings.SplitAfter(msg.Text, "\n") {
+		if line == "" {
+			continue
+		}
+		if fits(cur.String() + line) {
+			cur.WriteString(line)
+			continue
+		}
+		flushCur()
+		if fits(line) {
+			cur.WriteString(line)
+			continue
+		}
+
+		// A single line is too large; split it at rune boundaries.
+		runes := []rune(line)
+		for len(runes) > 0 {
+			best := 1
+			if fits(string(runes[:1])) {
+				lo, hi := 2, len(runes)
+				for lo <= hi {
+					mid := (lo + hi) / 2
+					if fits(string(runes[:mid])) {
+						best = mid
+						lo = mid + 1
+					} else {
+						hi = mid - 1
+					}
+				}
+			}
+			parts = append(parts, makePart(string(runes[:best])))
+			runes = runes[best:]
+		}
+	}
+	flushCur()
+
+	if len(parts) == 0 {
+		return []Message{msg}
+	}
+	return parts
 }

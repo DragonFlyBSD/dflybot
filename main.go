@@ -23,6 +23,10 @@ const (
 	busBufferSize int = 100
 )
 
+type stopFunc func()
+
+func (f stopFunc) Stop() { f() }
+
 // Only need to use a single instance of Validate, which caches struct info.
 var validate = validator.New(validator.WithRequiredStructEnabled())
 
@@ -77,6 +81,10 @@ type Config struct {
 		// Optional output template for messages posted to Telegram; empty
 		// uses the built-in default (see format.go).
 		Template string `toml:"template"`
+		// Batching of consecutive IRC messages.
+		MergeWindow int `toml:"merge_window" validate:"omitempty,gte=0"`
+		MergeMaxAge int `toml:"merge_max_age" validate:"omitempty,gte=0"`
+		MergeMaxLen int `toml:"merge_max_len" validate:"omitempty,gte=0"`
 	} `toml:"telegram" validate:"required"`
 }
 
@@ -166,19 +174,29 @@ func main() {
 	}
 
 	if config.Telegram.Enabled {
-		tgbot, err := NewTgBot(config.Telegram.Token, config.Telegram.Chats, tgFmt)
+		tgbot, err := NewTgBot(config.Telegram.Token, config.Telegram.Chats,
+			tgFmt, config.Telegram.MergeWindow, config.Telegram.MergeMaxAge,
+			config.Telegram.MergeMaxLen)
 		if err != nil {
 			os.Exit(1)
 		}
 		go tgbot.Start()
 		stoppers = append(stoppers, tgbot)
 
+		sub := bus.Subscribe("telegram", busBufferSize)
+		done := make(chan struct{})
 		go func() {
-			sub := bus.Subscribe("telegram", busBufferSize)
+			defer close(done)
 			for msg := range sub.C {
 				tgbot.Post(msg)
 			}
 		}()
+		// Stop the subscription and drain it before stopping TgBot, so
+		// the final pending batch is flushed during shutdown.
+		stoppers = append(stoppers, stopFunc(func() {
+			sub.Close()
+			<-done
+		}))
 	}
 
 	icfg := &IrcConfig{

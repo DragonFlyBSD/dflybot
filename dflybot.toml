@@ -57,7 +57,17 @@ token = "???"
 # To obtain the Chat ID of a group chat, add the bot to the group and
 # send "/start" to the bot.
 chats = [???, ???]
+
 # Optional output template for messages posted to Telegram (HTML).
 # Available fields: .Source .Target .From .Text .Event .IsAction .IsPrivate
 # Helpers: html
 # template = ""
+
+# Batch consecutive IRC messages from the same sender and channel.
+#
+# inactivity delay before flushing a batch (seconds)
+merge_window = 15
+# maximum time a batch may be held (seconds)
+merge_max_age = 60
+# safe rendered length before flushing
+merge_max_len = 4000 
