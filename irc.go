@@ -130,12 +130,16 @@ func NewIrcBot(
 		ibot.log.Record(LogRecord{Timestamp: now, Type: LogTypeJoin, Channel: ch,
 			Nick: l.Nick, User: l.Ident, Host: l.Host})
 	})
-	conn.HandleFunc(irc.PART, func(_ *irc.Conn, l *irc.Line) {
+	conn.HandleFunc(irc.PART, func(c *irc.Conn, l *irc.Line) {
 		slog.Debug("IRC part", "channel", l.Target(), "nick", l.Nick)
 		now := time.Now()
 		ch := l.Target()
 		ibot.seen.Leave(ch, l.Nick, now)
-		ibot.delMember(ch, l.Nick)
+		if strings.EqualFold(l.Nick, c.Me().Nick) {
+			delete(ibot.members, ch) // we are no longer in this channel
+		} else {
+			ibot.delMember(ch, l.Nick)
+		}
 		rec := LogRecord{Timestamp: now, Type: LogTypePart, Channel: ch,
 			Nick: l.Nick, User: l.Ident, Host: l.Host}
 		if len(l.Args) > 1 { // the optional part message
@@ -386,21 +390,9 @@ func (b *IrcBot) tryCommand(text, target string, l *irc.Line) bool {
 		b.say(target, "pong")
 		return true
 	case "opme":
-		if !strings.HasPrefix(target, "#") {
-			b.say(target, "command opme only works in channel")
-			return true
-		}
-		if !b.hasModeOp(target) {
-			b.say(target, l.Nick+": I don't have the permission yet")
-			return true
-		}
 		b.handleOpMe(target, l.Nick, arg)
 		return true
 	case "seen":
-		if !strings.HasPrefix(target, "#") {
-			b.say(target, "command seen only works in channel")
-			return true
-		}
 		b.handleSeen(target, arg)
 		return true
 	default:
@@ -423,6 +415,33 @@ func (b *IrcBot) tryRecoverNick() {
 	}
 }
 
+// splitChannelArg splits an optional leading "#channel" argument from arg.
+func (b *IrcBot) splitChannelArg(arg string) (channel, rest string, ok bool) {
+	arg = strings.TrimSpace(arg)
+	if !strings.HasPrefix(arg, "#") {
+		return "", arg, false
+	}
+	i := strings.IndexAny(arg, " \t")
+	if i < 0 {
+		return arg, "", true
+	}
+	return arg[:i], strings.TrimSpace(arg[i+1:]), true
+}
+
+// joinedChannel returns dflybot's current name for the channel if it is
+// joined, matching channel names case-insensitively.
+func (b *IrcBot) joinedChannel(name string) (string, bool) {
+	if !strings.HasPrefix(name, "#") {
+		return "", false
+	}
+	for ch := range b.members {
+		if strings.EqualFold(ch, name) {
+			return ch, true
+		}
+	}
+	return "", false
+}
+
 func (b *IrcBot) hasModeOp(ch string) bool {
 	state := b.conn.StateTracker()
 	channel := state.GetChannel(ch)
@@ -442,10 +461,32 @@ func (b *IrcBot) hasModeOp(ch string) bool {
 	return privs.Op
 }
 
-func (b *IrcBot) handleOpMe(channel, nick, arg string) {
+func (b *IrcBot) handleOpMe(target, nick, arg string) {
+	channel := target
+	if ch, rest, ok := b.splitChannelArg(arg); ok {
+		// User explicitly specifies the channel; may send from
+		// a private chat.
+		joined, valid := b.joinedChannel(ch)
+		if !valid {
+			b.say(target, "not joined to channel: "+ch)
+			return
+		}
+		channel = joined
+		arg = rest
+	} else if !strings.HasPrefix(target, "#") {
+		// Otherwise, user must send from a joined channel.
+		b.say(target, "usage: !opme [#channel] <username>:<timestamp>:<hmac>")
+		return
+	}
+
+	if !b.hasModeOp(channel) {
+		b.say(target, nick+": I don't have the permission yet")
+		return
+	}
+
 	var creds map[string]string
 	for _, ch := range b.config.Channels {
-		if ch.Name == channel {
+		if strings.EqualFold(ch.Name, channel) {
 			creds = ch.OpMe
 			break
 		}
@@ -515,10 +556,27 @@ func (b *IrcBot) handleOpMe(channel, nick, arg string) {
 // handleSeen implements the !seen command: report the presence and last
 // activity times of a nick in the given channel, from the live state tracker
 // (presence) and the per-channel seen database (history).
-func (b *IrcBot) handleSeen(channel, query string) {
-	query = strings.TrimSpace(strings.TrimPrefix(query, "@"))
+func (b *IrcBot) handleSeen(target, arg string) {
+	channel := target
+	if ch, rest, ok := b.splitChannelArg(arg); ok {
+		// User explicitly specifies the channel; may query from
+		// a private chat.
+		joined, valid := b.joinedChannel(ch)
+		if !valid {
+			b.say(target, "not joined to channel: "+ch)
+			return
+		}
+		channel = joined
+		arg = rest
+	} else if !strings.HasPrefix(target, "#") {
+		// Otherwise, user must query from a joined channel.
+		b.say(target, "usage: !seen [#channel] <nick>")
+		return
+	}
+
+	query := strings.TrimSpace(strings.TrimPrefix(arg, "@"))
 	if query == "" {
-		b.say(channel, "usage: !seen <nick>")
+		b.say(target, "usage: !seen [#channel] <nick>")
 		return
 	}
 
@@ -529,7 +587,7 @@ func (b *IrcBot) handleSeen(channel, query string) {
 		}
 	}
 	res := b.seen.Lookup(channel, query, present)
-	b.say(channel, res.Text())
+	b.say(target, res.Text())
 }
 
 func (b *IrcBot) Start() {
