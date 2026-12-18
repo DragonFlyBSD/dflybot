@@ -62,12 +62,15 @@ const telegramDefaultTemplate = `
 {{- else -}}
 <code>{{.From}}</code>💬
 {{- end -}}
-{{- else if eq .Source "webhook" -}}
+{{" "}}<code>{{html .Text}}</code>
+{{- else -}}
+{{- if eq .Source "webhook" -}}
 <b>[Webhook {{.Target}}]</b> <code>{{.From}}</code>📢
 {{- else -}}
 <b>[❓ {{.Target}}]</b> <code>{{.From}}</code>
 {{- end -}}
 {{" "}}{{html .Text}}
+{{- end -}}
 `
 
 var templateFuncs = template.FuncMap{

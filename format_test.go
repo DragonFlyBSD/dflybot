@@ -56,7 +56,7 @@ func TestDefaultTelegramTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = "<b>[IRC #chan]</b> 👉 <code>aly</code> waves &amp; winks"
+	want = "<b>[IRC #chan]</b> 👉 <code>aly</code> <code>waves &amp; winks</code>"
 	if got != want {
 		t.Errorf("action tg render = %q, want %q", got, want)
 	}
@@ -66,7 +66,7 @@ func TestDefaultTelegramTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = "<b>[IRC #chan]</b> <code>aly</code>💬 hello"
+	want = "<b>[IRC #chan]</b> <code>aly</code>💬 <code>hello</code>"
 	if got != want {
 		t.Errorf("plain tg render = %q, want %q", got, want)
 	}
