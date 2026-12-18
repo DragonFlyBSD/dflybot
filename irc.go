@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -168,20 +167,16 @@ func NewIrcBot(
 	conn.HandleFunc(irc.PRIVMSG, func(c *irc.Conn, l *irc.Line) {
 		slog.Debug("IRC received message", "target", l.Target(), "sender", l.Nick, "text", l.Text())
 		me := c.Me().Nick
-		re := regexp.MustCompile(`^@?` + me + `\s*[:,]?\s+`)
-		text := strings.TrimSpace(l.Text())
-		if loc := re.FindStringIndex(text); loc != nil {
-			text = text[loc[1]:]
-		}
+		text := stripBotAddress(me, l.Text())
 		target := l.Target()
 		if target == l.Nick {
 			// Private message to me.
-			ibot.tryCommand(text, target, l)
+			ibot.tryCommand(strings.TrimSpace(text), target, l)
 		} else {
 			ibot.seen.Message(target, l.Nick, time.Now())
 			ibot.log.Record(LogRecord{Timestamp: time.Now(), Type: LogTypeMessage,
 				Channel: target, Nick: l.Nick, User: l.Ident, Host: l.Host, Text: l.Text()})
-			if !ibot.tryCommand(text, target, l) {
+			if !ibot.tryCommand(strings.TrimSpace(text), target, l) {
 				ibot.bus.Produce(Message{
 					Source:    SourceIRC,
 					Timestamp: time.Now(),
@@ -282,6 +277,27 @@ func NewIrcBot(
 	})
 
 	return ibot
+}
+
+// stripBotAddress removes a leading bot mention from raw text, if present.
+// It accepts an optional leading space, an optional '@', the bot nick, and
+// then one ' ', ':' or ',' character.
+func stripBotAddress(me, raw string) string {
+	if me == "" {
+		return raw
+	}
+
+	text := strings.TrimLeft(raw, " \t")
+	text = strings.TrimPrefix(text, "@")
+	if !strings.HasPrefix(text, me) {
+		return raw
+	}
+
+	rest := text[len(me):]
+	if len(rest) == 0 || (rest[0] != ' ' && rest[0] != ':' && rest[0] != ',') {
+		return raw
+	}
+	return rest[1:]
 }
 
 // say sends a message to target (a channel or a nick), and logs the bot's
